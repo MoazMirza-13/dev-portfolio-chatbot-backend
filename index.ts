@@ -21,7 +21,7 @@ app.get("/", (req: Request, res: Response) => {
 });
 
 app.post("/api/ai", async (req: Request, res: Response) => {
-  const { model, contents, config } = req.body;
+  const { model, contents, config, stream } = req.body;
 
   if (!model || !contents) {
     return res.status(400).json({ error: "Missing required parameters" });
@@ -29,6 +29,57 @@ app.post("/api/ai", async (req: Request, res: Response) => {
 
   try {
     const genAI = new GoogleGenAI({ apiKey });
+
+    if (stream) {
+      const responseStream = await genAI.models.generateContentStream({
+        model,
+        contents,
+        config,
+      });
+      const iterator = responseStream[Symbol.asyncIterator]();
+
+      // Wait for the first chunk so model errors still return a normal error
+      // response and the frontend can try its next configured model.
+      const first = await iterator.next();
+
+      res.status(200);
+      res.setHeader("Content-Type", "text/event-stream");
+      res.setHeader("Cache-Control", "no-cache, no-transform");
+      res.setHeader("Connection", "keep-alive");
+      res.setHeader("X-Accel-Buffering", "no");
+      res.flushHeaders();
+
+      let clientClosed = false;
+      const send = (data: unknown) => {
+        if (!clientClosed && !res.writableEnded) {
+          res.write(`data: ${JSON.stringify(data)}\n\n`);
+        }
+      };
+
+      res.on("close", () => {
+        clientClosed = true;
+        void iterator.return?.();
+      });
+
+      try {
+        let chunk = first;
+        while (!chunk.done && !clientClosed && !res.writableEnded) {
+          const parts = chunk.value.candidates?.[0]?.content?.parts;
+          if (parts?.length) send({ parts });
+          chunk = await iterator.next();
+        }
+
+        if (!clientClosed && !res.writableEnded) send({ done: true });
+      } catch (streamError) {
+        console.error("Gemini stream error:", (streamError as Error).message);
+        if (!clientClosed && !res.writableEnded) {
+          send({ error: "Stream interrupted" });
+        }
+      } finally {
+        if (!res.writableEnded) res.end();
+      }
+      return;
+    }
 
     const response = await genAI.models.generateContent({
       model,
