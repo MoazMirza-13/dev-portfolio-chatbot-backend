@@ -56,9 +56,16 @@ app.post("/api/ai", async (req: Request, res: Response) => {
         }
       };
 
+      const heartbeat = setInterval(() => {
+        if (!clientClosed && !res.writableEnded) {
+          res.write(": keep-alive\n\n");
+        }
+      }, 15000);
+
       res.on("close", () => {
         clientClosed = true;
-        void iterator.return?.();
+        clearInterval(heartbeat);
+        void iterator.return?.(undefined);
       });
 
       try {
@@ -76,6 +83,7 @@ app.post("/api/ai", async (req: Request, res: Response) => {
           send({ error: "Stream interrupted" });
         }
       } finally {
+        clearInterval(heartbeat);
         if (!res.writableEnded) res.end();
       }
       return;
