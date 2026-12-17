@@ -16,6 +16,147 @@ if (!apiKey) {
   throw new Error("GEMINI_API_KEY is not set");
 }
 
+type GeminiStreamChunk = {
+  candidates?: Array<{
+    content?: {
+      parts?: unknown[];
+    };
+  }>;
+  error?: {
+    message?: string;
+  };
+};
+
+function toGeminiRestBody(
+  contents: unknown,
+  config: unknown,
+): Record<string, unknown> {
+  const source = (config ?? {}) as Record<string, unknown>;
+  const {
+    systemInstruction,
+    tools,
+    toolConfig,
+    safetySettings,
+    cachedContent,
+    ...generationConfig
+  } = source;
+
+  const body: Record<string, unknown> = {
+    contents,
+    generationConfig,
+  };
+
+  if (systemInstruction) {
+    body.systemInstruction =
+      typeof systemInstruction === "string"
+        ? { parts: [{ text: systemInstruction }] }
+        : systemInstruction;
+  }
+  if (tools) body.tools = tools;
+  if (toolConfig) body.toolConfig = toolConfig;
+  if (safetySettings) body.safetySettings = safetySettings;
+  if (cachedContent) body.cachedContent = cachedContent;
+
+  return body;
+}
+
+async function* streamGeminiContent(
+  model: string,
+  contents: unknown,
+  config: unknown,
+) {
+  const url = new URL(
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      model,
+    )}:streamGenerateContent`,
+  );
+  url.searchParams.set("alt", "sse");
+
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-goog-api-key": apiKey,
+    },
+    body: JSON.stringify(toGeminiRestBody(contents, config)),
+  });
+
+  if (!response.ok) {
+    throw new Error(
+      `Gemini stream request failed: ${response.status} ${response.statusText} ${await response.text()}`,
+    );
+  }
+
+  if (!response.body) throw new Error("Gemini stream body is empty");
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  const takeEvents = () => {
+    const events: string[] = [];
+    let separator: RegExpMatchArray | null;
+
+    while ((separator = buffer.match(/\r?\n\r?\n/))) {
+      const boundary = separator.index ?? -1;
+      if (boundary < 0) break;
+
+      events.push(buffer.slice(0, boundary));
+      buffer = buffer.slice(boundary + separator[0].length);
+    }
+
+    return events;
+  };
+
+  const parseEvent = (rawEvent: string): GeminiStreamChunk | null => {
+    const data = rawEvent
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart())
+      .join("\n");
+
+    if (!data || data === "[DONE]") return null;
+
+    const event = JSON.parse(data) as GeminiStreamChunk;
+    if (event.error) {
+      throw new Error(event.error.message || "Gemini stream error");
+    }
+
+    return event;
+  };
+
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+
+      buffer += decoder.decode(value, { stream: true });
+      for (const rawEvent of takeEvents()) {
+        const event = parseEvent(rawEvent);
+        if (event) yield event;
+      }
+    }
+
+    buffer += decoder.decode();
+    for (const rawEvent of takeEvents()) {
+      const event = parseEvent(rawEvent);
+      if (event) yield event;
+    }
+
+    if (buffer.trim()) {
+      const event = parseEvent(buffer);
+      if (event) yield event;
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // The upstream connection may already be closed.
+    }
+    reader.releaseLock();
+  }
+}
+
 app.get("/", (req: Request, res: Response) => {
   res.send("✅ Chatbot Backend Server is running");
 });
@@ -31,11 +172,7 @@ app.post("/api/ai", async (req: Request, res: Response) => {
     const genAI = new GoogleGenAI({ apiKey });
 
     if (stream) {
-      const responseStream = await genAI.models.generateContentStream({
-        model,
-        contents,
-        config,
-      });
+      const responseStream = streamGeminiContent(model, contents, config);
       const iterator = responseStream[Symbol.asyncIterator]();
 
       // Wait for the first chunk so model errors still return a normal error
@@ -78,9 +215,34 @@ app.post("/api/ai", async (req: Request, res: Response) => {
 
         if (!clientClosed && !res.writableEnded) send({ done: true });
       } catch (streamError) {
-        console.error("Gemini stream error:", (streamError as Error).message);
+        const streamMessage = (streamError as Error).message;
+        console.warn(
+          "Gemini stream ended unexpectedly; retrying without streaming:",
+          streamMessage,
+        );
+
         if (!clientClosed && !res.writableEnded) {
-          send({ error: "Stream interrupted" });
+          try {
+            const fallback = await genAI.models.generateContent({
+              model,
+              contents,
+              config,
+            });
+            const parts = fallback.candidates?.[0]?.content?.parts;
+
+            if (parts?.length) {
+              send({ replace: true, parts });
+              send({ done: true });
+            } else {
+              send({ error: "Stream interrupted" });
+            }
+          } catch (fallbackError) {
+            console.error(
+              "Gemini fallback error:",
+              (fallbackError as Error).message,
+            );
+            send({ error: "Stream interrupted" });
+          }
         }
       } finally {
         clearInterval(heartbeat);
